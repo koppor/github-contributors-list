@@ -36,6 +36,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -54,6 +55,7 @@ import org.eclipse.jgit.revwalk.RevWalk;
 import org.h2.mvstore.MVMap;
 import org.h2.mvstore.MVStore;
 import org.kohsuke.github.GHCommit;
+import org.kohsuke.github.GHException;
 import org.kohsuke.github.GHFileNotFoundException;
 import org.kohsuke.github.GHPullRequest;
 import org.kohsuke.github.GHPullRequestCommitDetail;
@@ -104,6 +106,11 @@ public class gcl implements Callable<Integer> {
             "dependabot",
             "apps/dependabot",
             "apps/githubactions",
+            "Copilot",
+            "cursoragent",
+            "Github-Action-Bot",
+            "gradle-update-robot",
+            "junie-agent",
             "renovate[bot]",
             "renovate-bot");
 
@@ -111,6 +118,10 @@ public class gcl implements Callable<Integer> {
     private List<String> ignoredEmails = List.of(
             "49699333+dependabot[bot]@users.noreply.github.com",
             "bot@renovateapp.com",
+            "cursoragent@cursor.com",
+            "junie@jetbrains.com",
+            "noreply@anthropic.com",
+            "renovate@whitesourcesoftware.com",
             "118344674+github-merge-queue@users.noreply.github.com",
             "github-merge-queue@users.noreply.github.com",
             "gradle-update-robot@regolo.cc",
@@ -131,6 +142,14 @@ public class gcl implements Callable<Integer> {
     private static final String avatarImgWidth = "117";
 
     private static final String githubUsersEmailSuffix = "@users.noreply.github.com";
+
+    /// Matches both `login@users.noreply.github.com` and `12345+login@users.noreply.github.com`
+    private static final Pattern githubUsersEmail = Pattern.compile("(?:\\d+\\+)?([^@+]+)" + Pattern.quote(githubUsersEmailSuffix), Pattern.CASE_INSENSITIVE);
+
+    private static final String coAuthoredByPrefix = "Co-authored-by:";
+
+    /// Number of commits to inspect when searching for the GitHub account belonging to an email
+    private static final int maxCommitsToInspect = 10;
 
     private record Contributor(String name, String url, String avatarUrl, String commitName) implements Serializable {
         public String getUserId() {
@@ -176,7 +195,10 @@ public class gcl implements Callable<Integer> {
         }
     }
 
-    private SortedSet<Contributor> contributors = new TreeSet<>((a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name));
+    private SortedSet<Contributor> contributors = new TreeSet<>(
+            Comparator.comparing(Contributor::name, String.CASE_INSENSITIVE_ORDER)
+                      // Different persons can have the same name
+                      .thenComparing(Contributor::url));
 
     private SortedSet<String> fallbacks = new TreeSet<>();
 
@@ -244,7 +266,8 @@ public class gcl implements Callable<Integer> {
 
             CommitRangeInformation commitRangeInformation = getCommitRangeInformation(repository, git);
             MVMap<String, Contributor> loginToContributor = store.openMap("loginToContributor");
-            MVMap<String, Contributor> emailToContributor = store.openMap("emailToContributor");
+            // "v2", because the first version contains accounts guessed by name
+            MVMap<String, Contributor> emailToContributor = store.openMap("emailToContributor-v2");
 
             // We need a completely new RevWalk object to have RevSort.REVERSE working
             // MWE shown at https://stackoverflow.com/a/78390567/873282.
@@ -415,12 +438,12 @@ public class gcl implements Callable<Integer> {
                         ignored = true;
                     }
 
-                    if (name != null && ignoredUsers.contains(name)) {
+                    if (name != null && isIgnoredUser(name)) {
                         Logger.trace("Ignored because of name: {}", contributor);
                         ignored = true;
                     }
 
-                    if (author.getLogin() != null && ignoredUsers.contains(author.getLogin())) {
+                    if (author.getLogin() != null && isIgnoredUser(author.getLogin())) {
                         Logger.trace("Ignored because of login: {}", contributor);
                         ignored = true;
                     }
@@ -435,7 +458,15 @@ public class gcl implements Callable<Integer> {
             }
         }
 
-        analyzeRegularCommit(authorOfCommit, emailToContributor, gitHub, NO_PR, commit.getName(), commit.getFullMessage());
+        analyzeRegularCommit(authorOfCommit, emailToContributor, gitHub, ghRepository, NO_PR, commit.getName(), commit.getFullMessage());
+    }
+
+    /**
+     * Checks for a login or name. GitHub reserves the suffix "[bot]" for apps, thus these are always ignored.
+     */
+    private boolean isIgnoredUser(String user) {
+        return user != null
+                && (user.endsWith("[bot]") || ignoredUsers.stream().anyMatch(user::equalsIgnoreCase));
     }
 
     /**
@@ -467,34 +498,31 @@ public class gcl implements Callable<Integer> {
         PagedIterator<GHPullRequestCommitDetail> ghCommitIterator = pullRequest.listCommits().iterator();
         while (ghCommitIterator.hasNext()) {
             GHPullRequestCommitDetail ghCommit = ghCommitIterator.next();
-            analyzeGhCommit(emailToContributor, gitHub, number, ghCommit);
+            analyzeGhCommit(emailToContributor, gitHub, ghRepository, number, ghCommit);
         }
 
         return true;
     }
 
-    private void analyzeGhCommit(MVMap<String, Contributor> emailToContributor, GitHub gitHub, String number, GHPullRequestCommitDetail ghCommit) {
+    private void analyzeGhCommit(MVMap<String, Contributor> emailToContributor, GitHub gitHub, GHRepository ghRepository, String number, GHPullRequestCommitDetail ghCommit) {
         GHPullRequestCommitDetail.Commit theCommit = ghCommit.getCommit();
 
-        // GitHub's API does not set the real GitHub username, so following does not work
-        // This is very different from the information, which is available in GitHub's web interface
-        // storeContributorData(loginToContributor, gitHub, theCommit.getAuthor().getUsername());
-        // storeContributorData(loginToContributor, gitHub, theCommit.getCommitter().getUsername());
-
+        // GHPullRequestCommitDetail does not offer the GitHub account of the author.
+        // Therefore, analyzeRegularCommit fetches the commit itself if the email is not yet known.
         CoAuthor authorOfCommit = new CoAuthor(theCommit.getAuthor().getName(), theCommit.getAuthor().getEmail());
-        analyzeRegularCommit(authorOfCommit, emailToContributor, gitHub, number, ghCommit.getSha(), theCommit.getMessage());
+        analyzeRegularCommit(authorOfCommit, emailToContributor, gitHub, ghRepository, number, ghCommit.getSha(), theCommit.getMessage());
     }
 
-    private void analyzeRegularCommit(CoAuthor authorOfCommit, MVMap<String, Contributor> emailToContributor, GitHub gitHub, String prNumber, String commitName, String commitMessage) {
-        Optional<Contributor> contributor = lookupContributorData(emailToContributor, gitHub, prNumber, commitName, authorOfCommit);
+    private void analyzeRegularCommit(CoAuthor authorOfCommit, MVMap<String, Contributor> emailToContributor, GitHub gitHub, GHRepository ghRepository, String prNumber, String commitName, String commitMessage) {
+        Optional<Contributor> contributor = lookupContributorData(emailToContributor, gitHub, prNumber, commitName, authorOfCommit, () -> getLinkedAuthor(ghRepository, commitName));
         // In case an author is ignored, the Optional is empty
         contributor.ifPresent(contributors::add);
 
         // Parse commit message for "Co-authored-by" hints
         commitMessage.lines()
-                     .filter(line -> line.startsWith("Co-authored-by:"))
+                     .filter(line -> line.regionMatches(true, 0, coAuthoredByPrefix, 0, coAuthoredByPrefix.length()))
                      .map(CoAuthor::new)
-                     .map(coAuthor -> lookupContributorData(emailToContributor, gitHub, prNumber, commitName, coAuthor))
+                     .map(coAuthor -> lookupContributorData(emailToContributor, gitHub, prNumber, commitName, coAuthor, () -> null))
                      .filter(Optional::isPresent)
                      .map(Optional::get)
                      .forEach(contributors::add);
@@ -536,16 +564,20 @@ public class gcl implements Callable<Integer> {
 
     private List<Contributor> cleanUpContributors(SortedSet<Contributor> contributors) {
         LinkedHashMap<String, Contributor> urlToContributor = new LinkedHashMap<>();
+        Set<String> namesWithAccount = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        contributors.stream().filter(contributor -> !contributor.url().isEmpty()).map(Contributor::name).forEach(namesWithAccount::add);
         contributors.forEach(contributor -> {
-            if (!contributor.url().isEmpty()) {
-                String[] split = contributor.url().split("/");
-                if (split.length > 1) {
-                    String userId = split[split.length - 1];
-                    if (ignoredUsers.contains(userId)) {
-                        Logger.trace("Ignored because of userId {}: {}", userId, contributor);
-                        return;
-                    }
+            if (contributor.url().isEmpty()) {
+                // No GitHub account found. The URL cannot be used as key, because it is the same for all of them.
+                if (!namesWithAccount.contains(contributor.name())) {
+                    urlToContributor.put("name:" + contributor.name(), contributor);
                 }
+                return;
+            }
+            String userId = contributor.getUserId();
+            if (isIgnoredUser(userId)) {
+                Logger.trace("Ignored because of userId {}: {}", userId, contributor);
+                return;
             }
             if (urlToContributor.containsKey(contributor.url())) {
                 Logger.trace("Duplicate URL found: {}", contributor.url());
@@ -586,7 +618,7 @@ public class gcl implements Callable<Integer> {
         String login = ghUser.getLogin();
         Logger.trace("Login: {}", login);
 
-        if (ignoredUsers.contains(login)) {
+        if (isIgnoredUser(login)) {
             Logger.trace("Ignored because of login {}", login);
             return;
         } else {
@@ -612,7 +644,7 @@ public class gcl implements Callable<Integer> {
             name = login;
         }
 
-        if (ignoredUsers.contains(name)) {
+        if (isIgnoredUser(name)) {
             Logger.trace("Ignored because of name {}", name);
             return;
         }
@@ -642,21 +674,16 @@ public class gcl implements Callable<Integer> {
     }
 
     /**
-     * Looks up the contributor data for the given co-author. If the co-author is already in the contributors set, the lookup is skipped.
-     * If the co-author is in the ignoredUsers or ignoredEmails lists, the lookup is skipped and an empty Optional is returned.
+     * Looks up the contributor data for the given co-author. Each combination of name and email is looked up only once.
+     * If the co-author is in the ignoredUsers or ignoredEmails lists, an empty Optional is returned.
      *
-     * @return an Optional with the contributor data if the lookup was successful, otherwise an empty Optional.
+     * @param linkedAccount provides the account GitHub links to the commit (null if unknown). Only called if the email is not yet known.
+     * @return an Optional with the contributor data. If no GitHub account was found, the contributor has an empty URL.
      */
-    private Optional<Contributor> lookupContributorData(MVMap<String, Contributor> emailToContributor, GitHub gitHub, String prNumber, String commitName, CoAuthor coAuthor) {
+    private Optional<Contributor> lookupContributorData(MVMap<String, Contributor> emailToContributor, GitHub gitHub, String prNumber, String commitName, CoAuthor coAuthor, Supplier<GHUser> linkedAccount) {
         Logger.trace("Looking up {}", coAuthor);
-        if (alreadyChecked.contains(coAuthor)) {
+        if (!alreadyChecked.add(coAuthor)) {
             Logger.trace("Already checked {}", coAuthor);
-            return Optional.empty();
-        }
-        alreadyChecked.add(coAuthor);
-
-        if (contributors.stream().anyMatch(contributor -> contributor.name.equalsIgnoreCase(coAuthor.name))) {
-            Logger.trace("Already found {}", coAuthor);
             return Optional.empty();
         }
 
@@ -667,8 +694,15 @@ public class gcl implements Callable<Integer> {
             return Optional.empty();
         }
 
-        if (ignoredUsers.contains(coAuthor.name)) {
+        if (isIgnoredUser(coAuthor.name)) {
             Logger.trace("Ignored because of name: {}", coAuthor);
+            return Optional.empty();
+        }
+
+        Matcher githubEmailMatcher = githubUsersEmail.matcher(email);
+        String loginFromEmail = githubEmailMatcher.matches() ? githubEmailMatcher.group(1) : null;
+        if (isIgnoredUser(loginFromEmail)) {
+            Logger.trace("Ignored because of login {} in email: {}", loginFromEmail, coAuthor);
             return Optional.empty();
         }
 
@@ -676,89 +710,20 @@ public class gcl implements Callable<Integer> {
         if (contributor != null) {
             // We already know this email, just check whether we ignore this one
             String userId = contributor.getUserId();
-            if (ignoredUsers.contains(userId)) {
+            if (isIgnoredUser(userId)) {
                 Logger.trace("Ignored because of userId {}: {}", userId, coAuthor);
                 return Optional.empty();
             }
             return Optional.of(contributor);
         }
 
-        if (!ghLookup) {
-            Logger.trace("Online lookup disabled. Using {} as fallback.", coAuthor.name);
-            fallbacks.add(coAuthor.name);
-            fallbackSources.put(coAuthor.name, new PRAppearance(prNumber, commitName));
-            return Optional.of(new Contributor(coAuthor.name, "", "", commitName));
-        }
+        GHUser user = ghLookup ? findUser(gitHub, coAuthor, loginFromEmail, linkedAccount) : null;
 
-        GHUser user = null;
-        String lookup = null;
-
-        if (!email.equals("")) {
-            PagedSearchIterable<GHUser> list = gitHub.searchUsers().q(email).list();
-            if (list.getTotalCount() == 1) {
-                user = list.iterator().next();
-                String login = user.getLogin();
-                if (ignoredUsers.contains(login)) {
-                    Logger.trace("Ignored because of login {}: {}", login, coAuthor);
-                    return Optional.empty();
-                }
-                Contributor newContributor = new Contributor(login, user.getHtmlUrl().toString(), user.getAvatarUrl(), commitName);
-                emailToContributor.put(email, newContributor);
-                return Optional.of(newContributor);
-            }
-            if (list.getTotalCount() > 1) {
-                Logger.error("Multiple users found for the email of {}. Ignoring", coAuthor);
+        if (user == null) {
+            if (contributors.stream().anyMatch(existing -> existing.name.equalsIgnoreCase(coAuthor.name))) {
+                Logger.trace("No user found for {}, but there is a contributor with the same name", coAuthor);
                 return Optional.empty();
             }
-
-            lookup = email;
-
-            if (email.contains("+")) {
-                Logger.trace("Found + in email. Removing the part before it.");
-                lookup = email.substring(email.indexOf('+') + 1);
-            }
-
-            if (user == null) {
-                Logger.trace("Trying to find username derived from email.");
-                int atPosition = lookup.indexOf('@');
-                if (atPosition < 0) {
-                    Logger.debug("No @ found in email {}", email);
-                } else {
-                    lookup = lookup.substring(0, atPosition);
-                    Logger.trace("Looking up {}", lookup);
-                    try {
-                        user = gitHub.getUser(lookup);
-                    } catch (IOException e) {
-                        Logger.trace("User not found for {}", lookup);
-                    }
-                }
-            }
-        }
-
-        if (user == null) {
-            Logger.trace("No results. Trying to find username equal to name.");
-            lookup = coAuthor.name;
-            Logger.trace("Looking up {}", lookup);
-            try {
-                user = gitHub.getUser(lookup);
-            } catch (IOException e) {
-                Logger.trace("User not found for {}", lookup);
-            }
-        }
-
-        if (user == null) {
-            String mappedLogin = loginMapping.get(lookup);
-            if (mappedLogin != null) {
-                Logger.trace("No results. Trying to find mapped login {}", mappedLogin);
-                try {
-                    user = gitHub.getUser(mappedLogin);
-                } catch (IOException e) {
-                    Logger.trace("User not found for {}", mappedLogin);
-                }
-            }
-        }
-
-        if (user == null) {
             Logger.trace("No user found for {}. Using {} as fallback.", coAuthor, coAuthor.name);
             fallbacks.add(coAuthor.name);
             fallbackSources.put(coAuthor.name, new PRAppearance(prNumber, commitName));
@@ -766,7 +731,7 @@ public class gcl implements Callable<Integer> {
         }
 
         String login = user.getLogin();
-        if (ignoredUsers.contains(login)) {
+        if (isIgnoredUser(login)) {
             Logger.trace("Ignored because of login {}: {}", login, coAuthor);
             return Optional.empty();
         }
@@ -777,13 +742,13 @@ public class gcl implements Callable<Integer> {
         } catch (IOException e) {
             // handled later in the == null case
         }
-        if (name == null) {
-            String usersLogin = user.getLogin();
-            Logger.debug("Could not get name for {}. Falling back to login {}", user, usersLogin);
-            name = usersLogin;
+        if (name == null || name.isBlank()) {
+            Logger.debug("Could not get name for {}. Falling back to login {}", user, login);
+            name = login;
         }
+        name = name.trim();
 
-        if (ignoredUsers.contains(name)) {
+        if (isIgnoredUser(name)) {
             Logger.trace("Ignored because of name {}: {}", name, coAuthor);
             return Optional.empty();
         }
@@ -792,7 +757,99 @@ public class gcl implements Callable<Integer> {
 
         Logger.trace("Found user {} for {}", newContributor, coAuthor);
 
-        emailToContributor.put(email, newContributor);
+        if (!email.isEmpty()) {
+            emailToContributor.put(email, newContributor);
+        }
         return Optional.of(newContributor);
+    }
+
+    /**
+     * Finds the GitHub account of the given co-author.
+     *
+     * @implNote Does not try the name or the local part of an arbitrary email as login: These accounts can belong to somebody else.
+     *
+     * @return null if no account was found
+     */
+    private GHUser findUser(GitHub gitHub, CoAuthor coAuthor, String loginFromEmail, Supplier<GHUser> linkedAccount) {
+        String mappedLogin = loginMapping.get(coAuthor.name);
+        if (mappedLogin != null) {
+            GHUser user = getUser(gitHub, mappedLogin);
+            if (user != null) {
+                return user;
+            }
+        }
+
+        GHUser user = linkedAccount.get();
+        if (user != null) {
+            return user;
+        }
+
+        if (loginFromEmail != null) {
+            return getUser(gitHub, loginFromEmail);
+        }
+
+        if (coAuthor.email.isEmpty()) {
+            return null;
+        }
+
+        user = searchUserByEmail(gitHub, coAuthor.email);
+        if (user != null) {
+            return user;
+        }
+        return searchUserByCommits(gitHub, coAuthor.email);
+    }
+
+    private static GHUser getUser(GitHub gitHub, String login) {
+        try {
+            return gitHub.getUser(login);
+        } catch (IOException e) {
+            Logger.trace("User not found for {}", login);
+            return null;
+        }
+    }
+
+    /**
+     * @return the account GitHub links to the author of the given commit, null if there is none
+     */
+    private static GHUser getLinkedAuthor(GHRepository ghRepository, String sha) {
+        try {
+            return ghRepository.getCommit(sha).getAuthor();
+        } catch (IOException e) {
+            Logger.debug("Could not get author of commit {} from GitHub", sha, e);
+            return null;
+        }
+    }
+
+    /**
+     * Finds accounts with a public email
+     */
+    private static GHUser searchUserByEmail(GitHub gitHub, String email) {
+        try {
+            PagedSearchIterable<GHUser> list = gitHub.searchUsers().q(email).list();
+            if (list.getTotalCount() == 1) {
+                return list.iterator().next();
+            }
+        } catch (GHException e) {
+            Logger.debug("Could not search for users with email {}", email, e);
+        }
+        return null;
+    }
+
+    /**
+     * Finds accounts with a private email: GitHub links the commits of the email to the account.
+     */
+    private static GHUser searchUserByCommits(GitHub gitHub, String email) {
+        try {
+            Iterator<GHCommit> commits = gitHub.searchCommits().authorEmail(email).list().withPageSize(maxCommitsToInspect).iterator();
+            for (int i = 0; i < maxCommitsToInspect && commits.hasNext(); i++) {
+                GHUser author = commits.next().getAuthor();
+                if (author != null) {
+                    return author;
+                }
+            }
+        } catch (IOException | GHException e) {
+            Logger.debug("Could not search for commits with author email {}", email, e);
+        }
+        return null;
     }
 }

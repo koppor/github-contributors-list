@@ -9,10 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - If email contains no `@` character, there is no exception anymore.
+- Contributors are not linked to accounts of other persons anymore: The name and the local part of an email are not tried as login any longer. Instead, the account linked by GitHub to the commits is used.
+- All contributors without a GitHub account are listed. Previously, only the first one was.
+- Different contributors having the same name are all listed.
+- `Co-authored-by:` is recognized regardless of the case.
 
 ### Changed
 
 - No more alignment of columns.
+- Logins ending with `[bot]` are always ignored, and `--filter` ignores the case.
+- As default, Claude, Copilot, Cursor, Junie, and the Gradle Update Robot are ignored.
 
 ## [2024-07-15]
 
