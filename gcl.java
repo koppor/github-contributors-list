@@ -16,8 +16,13 @@
 //DEPS org.tinylog:slf4j-tinylog:2.8.1 // because of jgit
 //FILES tinylog.properties
 
+import java.io.Console;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -210,6 +215,8 @@ public class gcl implements Callable<Integer> {
     private MutableMultimap<String, PRAppearance> fallbackSources = Multimaps.mutable.sortedBag.empty(Comparator.comparing(PRAppearance::prNumber));
 
     public static void main(String... args) throws Exception {
+        useUtf8IfRedirected();
+
         CommandLine commandLine = new CommandLine(new gcl());
 
         CommandLine.ParseResult parseResult = commandLine.parseArgs(args);
@@ -219,6 +226,17 @@ public class gcl implements Callable<Integer> {
 
         int exitCode = commandLine.execute(args);
         System.exit(exitCode);
+    }
+
+    /**
+     * On Windows, Java writes redirected output in the system encoding (e.g., windows-1252), which breaks names in the generated Markdown.
+     * A terminal expects its own encoding; thus, the output is kept as is there.
+     */
+    private static void useUtf8IfRedirected() {
+        Console console = System.console();
+        if (console == null || !console.isTerminal()) {
+            System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
+        }
     }
 
     @Override

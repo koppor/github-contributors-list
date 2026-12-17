@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - All contributors without a GitHub account are listed. Previously, only the first one was.
 - Different contributors having the same name are all listed.
 - `Co-authored-by:` is recognized regardless of the case.
+- Output redirected to a file is always UTF-8, also on Windows.
 
 ### Changed
 

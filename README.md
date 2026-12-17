@@ -80,6 +80,13 @@ In case of issues, try to delete `gcl.mv` to start with a fresh cache.
 
 ⚠ In case contributors are not ignored, please delete `gcl.mv` and try again. ⚠
 
+Are names with special characters broken when redirecting the output in PowerShell?
+PowerShell re-encodes the output of `jbang`. Execute following command before running the tool:
+
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+```
+
 ## Implementation details
 
 - `gcl.mv` is an [MVStore](https://www.h2database.com/html/mvstore.html) caching contributor information returned by GitHub's API.
